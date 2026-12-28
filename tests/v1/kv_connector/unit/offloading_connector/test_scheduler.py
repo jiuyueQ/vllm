@@ -5764,6 +5764,65 @@ def test_short_hit_does_not_probe_past_the_full_attention_cap(request_runner):
     )
 
 
+@pytest.mark.parametrize(
+    ("num_tokens", "num_computed_tokens"),
+    [
+        # Short prompt: 3 chunks < window (4 chunks) < 2 * 3.
+        (13, 0),
+        # Longer prompt with partial local prefix hit leaving 3 uncomputed chunks.
+        (29, 16),
+    ],
+)
+def test_sliding_window_prefetch_short_scan_batches_all_keys(
+    num_tokens: int, num_computed_tokens: int
+):
+    """When a sliding-window scan has fewer keys than the window size,
+    `_sliding_window_keys` must clamp the slice start to 0 instead of indexing
+    with a negative offset and dropping leading keys into a second lookup."""
+    block_size = 4
+    vllm_config = _make_vllm_config()
+    vllm_config.cache_config.block_size = block_size
+    vllm_config.speculative_config = None
+    vllm_config.num_hash_lookahead_tokens = 0
+    vllm_config.kv_events_config = KVEventsConfig(
+        enable_kv_cache_events=False, publisher="null"
+    )
+    swa_spec = sliding_window_layer(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+        sliding_window=16,
+    )
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[make_kv_cache_group(["swa_layer"], swa_spec)],
+        )
+    )
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    manager = _as_mock(scheduler.manager)
+    manager.lookup.side_effect = _lookup_all(LookupResult.HIT)
+
+    request = _make_partial_tail_request(
+        scheduler, request_id="swa_short_scan", num_tokens=num_tokens
+    )
+    req_status = scheduler._req_status["swa_short_scan"]
+    expected_keys = list(
+        req_status.group_states[0].offload_keys[num_computed_tokens // block_size :]
+    )
+    assert len(expected_keys) == 3
+
+    num_hit_tokens, load_async = scheduler.get_num_new_matched_tokens(
+        request, num_computed_tokens
+    )
+    assert (num_hit_tokens, load_async) == (len(expected_keys) * block_size, True)
+    assert len(manager.lookup.call_args_list) == 1
+    assert list(manager.lookup.call_args_list[0].args[0]) == expected_keys
+
+
 @pytest.mark.parametrize("async_scheduling", [True, False])
 def test_offloading_connector(request_runner, async_scheduling: bool):
     block_size = 4

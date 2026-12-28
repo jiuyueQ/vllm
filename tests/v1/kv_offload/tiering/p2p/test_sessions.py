@@ -2906,6 +2906,47 @@ class TestServerFlows:
         assert not any(m[TYPE_KEY] == TransferDoneMsg.TYPE for m in conn._sent)
         assert session.poll().stores == []
 
+    @pytest.mark.parametrize("completion", ["cancel", "done", "failed"])
+    def test_empty_fetch_keeps_pins_of_inflight_transfers_until_terminal(
+        self, completion, monkeypatch
+    ):
+        """A terminal empty FetchMsg fails unwritten jobs immediately, but keeps
+        source pins of any round with inflight transfers until the transport
+        reports those transfers terminal."""
+        monkeypatch.setattr(server_mod, "_CANCEL_RETRY_INTERVAL_S", 0.0)
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+        tid = self._submit_unconfirmed_transfer(session, conn, transport)
+        # Job 2 supplies a block nobody demanded: no transfer reads it.
+        session.add_stored_blocks("req-1", [OffloadKey(b"k2")], [1], job_id=2)
+        conn.enqueue(
+            {
+                TYPE_KEY: FetchMsg.TYPE,
+                FetchMsg.KV_REQUEST_ID: "req-1",
+                FetchMsg.ROUND_SEQ: 1,
+                FetchMsg.KEYS: [],
+                FetchMsg.BLOCK_INDEXES: [],
+            }
+        )
+        assert session.poll().stores == [StoreResult(job_id=2, success=False)]
+        for _ in range(3):
+            assert session.poll().stores == []
+        assert 1 in session._server._store_jobs
+        assert tid in session._server._inflight
+        assert any(mode == "wait" for _, mode in transport._cancel_calls)
+
+        if completion == "cancel":
+            transport._cancel_still_inflight.clear()
+        elif completion == "done":
+            transport._poll_done.append(tid)
+        else:
+            transport._poll_failed.append(tid)
+
+        assert session.poll().stores == [StoreResult(job_id=1, success=False)]
+        assert 1 not in session._server._store_jobs
+        assert tid not in session._server._inflight
+        assert session.poll().stores == []
+
     @pytest.mark.parametrize("success", [True, False])
     def test_abort_acks_after_late_terminal_without_transfer_done(
         self, success, monkeypatch

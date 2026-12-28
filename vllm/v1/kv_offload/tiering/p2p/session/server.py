@@ -414,8 +414,18 @@ class ServerRole:
         if not keys:
             # Terminal empty fetch: close the lookup phase and drain
             # every round with no TransferDoneMsg (nothing waits on it).
+            # Rounds with inflight transfers stay pinned until the transport
+            # reports them terminal; cancel them so collect_results drains them.
             self._finish_inbound_lookups(kv_request_id)
             for key in list(st.outbound):
+                rnd = st.outbound[key]
+                if rnd.inflight:
+                    if not rnd.cancelled:
+                        rnd.cancelled = True
+                        self._pending_store_results.extend(
+                            self._fail_unwritten_round_jobs(rnd)
+                        )
+                    continue
                 self._finalize_outbound(kv_request_id, key, send_done=False)
             return
         if result.local_idxs:
@@ -1073,6 +1083,10 @@ class ServerRole:
         req = st.outbound[round_key]
         if req.cancelled and req.inflight:
             return
+        assert not req.inflight, (
+            f"cannot finalize kv_request_id={kv_request_id} round={round_key} "
+            f"with {req.inflight} inflight transfer(s)"
+        )
         fetch = self._pending_fetches.pop((kv_request_id, round_key), None)
         if fetch is not None and fetch.ctx is not None:
             self._finished_lookup_ctxs.append(fetch.ctx)
